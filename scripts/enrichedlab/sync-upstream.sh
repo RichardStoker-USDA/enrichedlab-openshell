@@ -32,12 +32,25 @@ series=enrichedlab/main
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-if [[ -n $(git status --porcelain --untracked-files=all) ]]; then
+if ! tree_status=$(git status --porcelain --untracked-files=all); then
+  echo "refused: git status failed" >&2
+  exit 2
+fi
+if [[ -n $tree_status ]]; then
   echo "refused: the working tree has uncommitted or untracked changes" >&2
   exit 2
 fi
 start_branch=$(git rev-parse --abbrev-ref HEAD)
-trap 'git checkout -q "$start_branch" 2>/dev/null || true' EXIT
+# shellcheck disable=SC2329 # invoked indirectly via EXIT trap
+cleanup() {
+  local rc=$?
+  if ! git checkout -q "$start_branch"; then
+    echo "failed to restore starting branch $start_branch" >&2
+    if [[ $rc -eq 0 ]]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
 
 # Reuse conflict resolutions: one made on enrichedlab/next is replayed when the release is merged.
 git config rerere.enabled true
@@ -70,10 +83,17 @@ echo "$series: contains upstream $contained; newest upstream release is $newest"
 
 status=0
 merge_into() {
-  local branch=$1 target=$2 message=$3
-  if ! git checkout -q -B "$branch" "$series"; then
-    echo "$branch: failed to check out $series" >&2
-    return 1
+  local branch=$1 target=$2 message=$3 mode=$4
+  if [[ $mode == create ]]; then
+    if ! git checkout -q -b "$branch" "$series"; then
+      echo "$branch: failed to create new branch from $series (already exists or checkout failed)" >&2
+      return 1
+    fi
+  else
+    if ! git checkout -q -B "$branch" "$series"; then
+      echo "$branch: failed to check out $series" >&2
+      return 1
+    fi
   fi
   if git merge --no-ff --quiet --signoff -m "$message" "$target" >/dev/null 2>&1; then
     echo "$branch: merged $target ($(git rev-parse --short "$branch"))"
@@ -87,7 +107,12 @@ merge_into() {
     fi
     echo "$branch: failed to commit resolved merge of $target" >&2
     git merge --abort >/dev/null 2>&1 || true
-    git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
+    if [[ $mode == create ]]; then
+      git checkout -q "$series" >/dev/null 2>&1 || true
+      git branch -d "$branch" >/dev/null 2>&1 || true
+    else
+      git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
+    fi
     return 1
   fi
   if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
@@ -97,24 +122,26 @@ merge_into() {
   else
     echo "$branch: failed to merge $target" >&2
   fi
-  git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
+  if [[ $mode == create ]]; then
+    git checkout -q "$series" >/dev/null 2>&1 || true
+    git branch -d "$branch" >/dev/null 2>&1 || true
+  else
+    git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
+  fi
   return 1
 }
 
 # 2. next: preview of the series with upstream main, rebuilt every time.
-merge_into enrichedlab/next "$upstream/main" "Preview: merge upstream main" || status=1
+merge_into enrichedlab/next "$upstream/main" "Preview: merge upstream main" reset || status=1
 
-# 3. A requested release gets its own merge branch for CI.
+# 3. A requested release gets its own merge branch for CI without overwriting an existing candidate.
 if [[ -n $merge_tag ]]; then
   stable | grep -qx "$merge_tag" || { echo "refused: $merge_tag is not an upstream stable release tag" >&2; exit 2; }
   if git merge-base --is-ancestor "$merge_tag" "$series"; then
     echo "$series already contains $merge_tag"
     merge_tag=""
-  elif git show-ref --verify --quiet "refs/heads/enrichedlab/merge-$merge_tag" && [[ $(git rev-parse "refs/heads/enrichedlab/merge-$merge_tag") != $(git rev-parse "$series") ]]; then
-    echo "refused: enrichedlab/merge-$merge_tag already has commits; publish or reset it manually before re-preparing" >&2
-    status=1
   else
-    merge_into "enrichedlab/merge-$merge_tag" "$merge_tag" "Merge upstream $merge_tag" || status=1
+    merge_into "enrichedlab/merge-$merge_tag" "$merge_tag" "Merge upstream $merge_tag" create || status=1
   fi
 elif [[ $newest != "$contained" ]]; then
   echo "to prepare it: $0 --merge $newest"

@@ -79,14 +79,14 @@ jobs:
             | python3 -c 'import json, sys; bins = [m["executable"] for line in sys.stdin if (m := json.loads(line)).get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "openshell_sandbox" and m.get("profile", {}).get("test") and m.get("executable")]; assert len(bins) == 1, bins; print(bins[0])')
           # Non-empty capability/bounding sets (eligible == false): capset must return EPERM.
           grep -Eq '^CapBnd:[[:space:]]+.*[1-9a-fA-F]' /proc/self/status
-          "$bin" --exact linux::child_seccomp::tests::filter_preserves_thread_and_process_creation --nocapture
+          OPENSHELL_CHILD_SECCOMP_EXPECT_EMPTY_CAPS=0 "$bin" --exact linux::child_seccomp::tests::filter_preserves_thread_and_process_creation --nocapture
           # Non-root with all capability and bounding sets cleared (eligible == true): empty capset drop allowed, non-empty denied.
           sudo setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
             --reuid="$(id -u)" --regid="$(id -g)" --clear-groups -- \
             bash -euo pipefail -c '
               test "$(id -u)" -ne 0
               test "$(grep -Ec "^Cap(Inh|Prm|Eff|Bnd|Amb):[[:space:]]+0+$" /proc/self/status)" -eq 5
-              "$1" --exact linux::child_seccomp::tests::filter_preserves_thread_and_process_creation --nocapture
+              OPENSHELL_CHILD_SECCOMP_EXPECT_EMPTY_CAPS=1 "$1" --exact linux::child_seccomp::tests::filter_preserves_thread_and_process_creation --nocapture
             ' _ "$bin"
 
   helm:

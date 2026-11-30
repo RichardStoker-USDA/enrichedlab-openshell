@@ -1027,6 +1027,16 @@ mod tests {
                 inheritable: CapabilitySet::empty(),
             };
             let eligible = capability_sets_are_empty();
+            if let Ok(expected) = std::env::var("OPENSHELL_CHILD_SECCOMP_EXPECT_EMPTY_CAPS") {
+                match expected.as_str() {
+                    "1" => assert!(eligible, "expected empty capability sets in this probe"),
+                    "0" => assert!(
+                        !eligible,
+                        "expected non-empty capability sets in this probe"
+                    ),
+                    other => panic!("unexpected OPENSHELL_CHILD_SECCOMP_EXPECT_EMPTY_CAPS={other}"),
+                }
+            }
             let original = capabilities(None).expect("read current thread capabilities");
             let mut filter = prepare(std::process::id().saturating_add(1))
                 .expect("prepare child hardening filter");
