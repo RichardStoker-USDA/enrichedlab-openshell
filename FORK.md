@@ -75,7 +75,8 @@ conflict is listed here and checked by hand on every merge:
 - The process reaper falls back to the kernel process table when task children lists are unavailable. It reads process stat files as bytes and only waits on its own direct children. Keep both kernel configurations covered.
 - On initial creation the Kubernetes driver reports a fixed terminal diagnostic when a current Ready or Finished
   condition identifies a failed Pod. It discards conflicting conditions and private container messages. The gateway
-  rejects relay access during admission and after an initial Pod failure. Check initial creation, restart and
+  rejects relay access during admission and after an initial Pod failure, and checks supervisor connectivity across
+  gateway replicas (`supervisor_connected`) only for an activated workload. Check initial creation, restart and
   terminal delivery for an activated workload separately on every merge.
 - The workload child filter checks every scalar ID used by build tools and X server helpers. For supplementary groups,
   the workload listener verifies the caller's full group list and acknowledges a match without writing credentials.
@@ -120,7 +121,7 @@ pair from the Sandbox object's `openshell.ai/warm-pair-id`.
 When pushing, the script also disables any upstream workflow GitHub has enabled in the fork. Upstream's workflows
 expect NVIDIA's runners and secrets; the fork runs only its own `enrichedlab-*` workflows.
 
-On the v0.1.9 line the gateway builds with vendored Z3 5.3.3. Use the same solver release for system-library tests. The receipt store and its forwarding keys use the SHA-256 provider from `openshell-crypto`. Existing receipt digests and record keys keep their byte format.
+On the v0.1.9 and v0.1.10 lines the gateway builds with vendored Z3 5.3.3. Use the same solver release for system-library tests. The receipt store and its forwarding keys use the SHA-256 provider from `openshell-crypto`. Existing receipt digests and record keys keep their byte format. Since v0.1.10 upstream names the gateway Helm chart `openshell`, so the fork publishes `oci://ghcr.io/richardstoker-usda/enrichedlab-openshell/charts/openshell`.
 
 ## Images
 
