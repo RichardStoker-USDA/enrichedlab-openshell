@@ -32,7 +32,7 @@ series=enrichedlab/main
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-if [[ -n $(git status --porcelain) ]]; then
+if [[ -n $(git status --porcelain --untracked-files=all) ]]; then
   echo "refused: the working tree has uncommitted or untracked changes" >&2
   exit 2
 fi
@@ -71,21 +71,33 @@ echo "$series: contains upstream $contained; newest upstream release is $newest"
 status=0
 merge_into() {
   local branch=$1 target=$2 message=$3
-  git checkout -q -B "$branch" "$series"
+  if ! git checkout -q -B "$branch" "$series"; then
+    echo "$branch: failed to check out $series" >&2
+    return 1
+  fi
   if git merge --no-ff --quiet --signoff -m "$message" "$target" >/dev/null 2>&1; then
     echo "$branch: merged $target ($(git rev-parse --short "$branch"))"
     return 0
   fi
   # rerere may have resolved every conflict from an earlier resolution.
-  if [[ -z $(git diff --name-only --diff-filter=U) ]]; then
-    git commit --quiet --no-edit --signoff
-    echo "$branch: merged $target with recorded resolutions ($(git rev-parse --short "$branch"))"
-    return 0
+  if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && [[ -z $(git diff --name-only --diff-filter=U) ]]; then
+    if git commit --quiet --no-edit --signoff; then
+      echo "$branch: merged $target with recorded resolutions ($(git rev-parse --short "$branch"))"
+      return 0
+    fi
+    echo "$branch: failed to commit resolved merge of $target" >&2
+    git merge --abort >/dev/null 2>&1 || true
+    git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
+    return 1
   fi
-  echo "$branch: CONFLICT merging $target in:" >&2
-  git diff --name-only --diff-filter=U | sed 's/^/  /' >&2
-  git merge --abort
-  git checkout -q -B "$branch" "$series"
+  if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    echo "$branch: CONFLICT merging $target in:" >&2
+    git diff --name-only --diff-filter=U | sed 's/^/  /' >&2
+    git merge --abort >/dev/null 2>&1 || true
+  else
+    echo "$branch: failed to merge $target" >&2
+  fi
+  git checkout -q -B "$branch" "$series" >/dev/null 2>&1 || true
   return 1
 }
 
@@ -98,6 +110,9 @@ if [[ -n $merge_tag ]]; then
   if git merge-base --is-ancestor "$merge_tag" "$series"; then
     echo "$series already contains $merge_tag"
     merge_tag=""
+  elif git show-ref --verify --quiet "refs/heads/enrichedlab/merge-$merge_tag" && [[ $(git rev-parse "refs/heads/enrichedlab/merge-$merge_tag") != $(git rev-parse "$series") ]]; then
+    echo "refused: enrichedlab/merge-$merge_tag already has commits; publish or reset it manually before re-preparing" >&2
+    status=1
   else
     merge_into "enrichedlab/merge-$merge_tag" "$merge_tag" "Merge upstream $merge_tag" || status=1
   fi

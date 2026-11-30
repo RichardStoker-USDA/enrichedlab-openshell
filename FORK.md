@@ -135,13 +135,15 @@ gateway Helm chart `openshell`, so the fork publishes
 
 ## Historical notes and upstream tracking
 
-- Published commit `ada27310e` (already on `enrichedlab/main`, authored by Richard Stoker) omitted its `Signed-off-by`
-  trailer before DCO enforcement. Per the branch rules, `enrichedlab/main` is never rewritten; the corresponding
-  upstream topic branch (`upstream/ocsf-action-attribute`, commit `956bf25b0`) carries the DCO sign-off.
-- Downstream patches without an upstream PR number yet (`fixed_pod_metadata`, `supervisor_egress`,
-  `supervisor_telemetry`, `orphan-reaper-proc`, `pinned-accounts` and non-root capability drops) are tracked on their
-  local `upstream/<topic>` branches pending upstream pull requests alongside
-  [NVIDIA/OpenShell#4104](https://github.com/NVIDIA/OpenShell/pull/4104).
+- Published commit `ada27310e` (already on `enrichedlab/main`, authored by Richard Stoker) and its cherry-pick
+  `956bf25b0` on `upstream/ocsf-action-attribute` omitted `Signed-off-by` trailers before DCO enforcement. Per the
+  branch rules, `enrichedlab/main` is never rewritten; this signed-off commit records the maintainer's DCO attestation
+  for `ada27310e` without rewriting published history.
+- Downstream patches currently split onto local `upstream/*` branches pending upstream pull requests (alongside
+  [NVIDIA/OpenShell#4104](https://github.com/NVIDIA/OpenShell/pull/4104)) are `upstream/child-setres`,
+  `upstream/fixed-pod-metadata`, `upstream/ocsf-action-attribute`, `upstream/orphan-reaper-proc`,
+  `upstream/supervisor-egress`, and `upstream/supervisor-telemetry`. The pinned-account helper and capability-drop
+  changes from `78cb63420` remain on the fork series and are not yet split onto an `upstream/*` branch.
 
 ## Images
 
