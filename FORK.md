@@ -36,9 +36,12 @@ scripts/enrichedlab/sync-upstream.sh --merge v0.1.9  # also prepare enrichedlab/
 scripts/enrichedlab/sync-upstream.sh --merge v0.1.9 --push origin
 ```
 
-The script refuses to run on a dirty tree, never moves `enrichedlab/main`, and enables `git rerere` for this
-repository so a conflict resolved once on `enrichedlab/next` is reused when the release is merged. After a merge
-branch passes CI:
+The script refuses to run on a dirty tree (including untracked files), signs off automated merge commits, pushes only
+to `origin` when preparation succeeds, never moves `enrichedlab/main`, and enables `git rerere` for this
+repository so a conflict resolved once on `enrichedlab/next` is reused when the release is merged. Pushing a merge
+branch runs `.github/workflows/enrichedlab-check.yml` (`EnrichedLab checks`), which qualifies formatting, clippy,
+vendored Z3 5.3.3, Linux sandbox isolation tests, server and Kubernetes driver unit tests, and Helm chart rendering on
+the candidate commit SHA. After `EnrichedLab checks` passes on that exact SHA:
 
 ```shell
 git switch enrichedlab/main
@@ -69,9 +72,10 @@ conflict is listed here and checked by hand on every merge:
   gateway therefore withholds the material itself: the compute driver factory reports whether supervisors use the
   gateway's collector (`supervisors_use_gateway_collector`), and when they do not, `withhold_supervisor_collector_material`
   fills upstream's header and TLS slots with empty values before `configure_supervisor_otlp_headers` and
-  `configure_supervisor_otlp_tls` run, so those calls leave them empty. Check on every merge that the compute runtime
-  is still built before those two calls; `withheld_collector_material_never_reaches_launch_bundles` fails if it is not.
-- The Kubernetes driver accepts optional supervisor_egress rules under sandbox_runtime. The driver uses them for dedicated Pods and the chart applies the same list to shared supervisors. The upstream supervisor_runtime_class_name setting selects their RuntimeClass. Keep the workload egress deny independent of the supervisor rules.
+  `configure_supervisor_otlp_tls` run, so those calls leave them empty. Check `openshell-server/src/lib.rs` by hand on
+  every merge to confirm `build_compute_runtime` still precedes those two calls; `withheld_collector_material_never_reaches_launch_bundles`
+  verifies that ordering's effect on launch bundles.
+- The Kubernetes driver accepts optional supervisor_egress rules under sandbox_runtime. The driver uses them for dedicated Pods and the chart applies the same list to shared supervisors. The upstream supervisor_runtime_class_name setting selects the RuntimeClass for dedicated supervisor Pods (shared supervisor Deployments do not read it). Keep the workload egress deny independent of the supervisor rules.
 - The process reaper falls back to the kernel process table when task children lists are unavailable. It reads process stat files as bytes and only waits on its own direct children. Keep both kernel configurations covered.
 - On initial creation the Kubernetes driver reports a fixed terminal diagnostic when a current Ready or Finished
   condition identifies a failed Pod. It discards conflicting conditions and private container messages. The gateway
@@ -92,11 +96,12 @@ conflict is listed here and checked by hand on every merge:
   collision and home `/sandbox`. An existing numeric user keeps its name, home and shell and uses the pinned primary
   group. Image files, supplementary groups and persistent workspace ownership are preserved. Image name service
   must support local files. Check both default and custom workspaces when syncing the Kubernetes driver.
-- Stored launch material never carries material the gateway withholds: when supervisors export elsewhere, the
+- Stored launch material never delivers material the gateway withholds: when supervisors export elsewhere, the
   supervisor pool removes it as it records, places or loads material (`launch_material_without_collector_headers`),
-  and the Kubernetes driver removes it from a recovered shared generation's Secret. Material without collector fields
-  is kept byte for byte, so a launch and its replay keep one admission fingerprint. While supervisors use the
-  gateway's collector, stored material keeps what it was launched with until the next launch.
+  and the Kubernetes driver strips it from the in-memory bundle recovered from a shared generation's Secret (existing
+  immutable Secrets keep their original bytes on the API server until generation cleanup or rotation). Material without
+  collector fields is kept byte for byte, so a launch and its replay keep one admission fingerprint. While supervisors
+  use the gateway's collector, stored material keeps what it was launched with until the next launch.
 - The standalone Kubernetes driver takes `--supervisor-telemetry` (`OPENSHELL_SUPERVISOR_TELEMETRY`) and resolves it
   against its own `--otlp*` exports in `standalone_supervisor_telemetry`; with no export it writes bundles as `off`.
   The gateway treats every remote driver as using its collector (`ConfiguredComputeDriver::Remote` in
@@ -121,7 +126,22 @@ pair from the Sandbox object's `openshell.ai/warm-pair-id`.
 When pushing, the script also disables any upstream workflow GitHub has enabled in the fork. Upstream's workflows
 expect NVIDIA's runners and secrets; the fork runs only its own `enrichedlab-*` workflows.
 
-On the v0.1.9 and v0.1.10 lines the gateway builds with vendored Z3 5.3.3. Use the same solver release for system-library tests. The receipt store and its forwarding keys use the SHA-256 provider from `openshell-crypto`. Existing receipt digests and record keys keep their byte format. Since v0.1.10 upstream names the gateway Helm chart `openshell`, so the fork publishes `oci://ghcr.io/richardstoker-usda/enrichedlab-openshell/charts/openshell`.
+On the v0.1.9 and v0.1.10 lines the gateway builds with vendored Z3 5.3.3 (`--features vendored-z3`, enabled in
+`.github/workflows/enrichedlab-images.yml` and verified by `.github/workflows/enrichedlab-check.yml`). Use the same
+solver release for system-library tests. The receipt store and its forwarding keys use the SHA-256 provider from
+`openshell-crypto`. Existing receipt digests and record keys keep their byte format. Since v0.1.10 upstream names the
+gateway Helm chart `openshell`, so the fork publishes
+`oci://ghcr.io/richardstoker-usda/enrichedlab-openshell/charts/openshell`.
+
+## Historical notes and upstream tracking
+
+- Published commit `ada27310e` (already on `enrichedlab/main`, authored by Richard Stoker) omitted its `Signed-off-by`
+  trailer before DCO enforcement. Per the branch rules, `enrichedlab/main` is never rewritten; the corresponding
+  upstream topic branch (`upstream/ocsf-action-attribute`, commit `956bf25b0`) carries the DCO sign-off.
+- Downstream patches without an upstream PR number yet (`fixed_pod_metadata`, `supervisor_egress`,
+  `supervisor_telemetry`, `orphan-reaper-proc`, `pinned-accounts` and non-root capability drops) are tracked on their
+  local `upstream/<topic>` branches pending upstream pull requests alongside
+  [NVIDIA/OpenShell#4104](https://github.com/NVIDIA/OpenShell/pull/4104).
 
 ## Images
 

@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Richard Stoker
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qualify EnrichedLab fork branches (including enrichedlab/merge-* candidates before fast-forwarding enrichedlab/main)
+# on GitHub-hosted Linux runners without relying on upstream runners or secrets.
+name: EnrichedLab checks
+
+on:
+  push:
+    branches: [enrichedlab/main, "enrichedlab/merge-*"]
+    paths-ignore: ["**/*.md", "docs/**", "fern/**", "rfc/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: enrichedlab-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks and Linux tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: enrichedlab-checks-linux-x86_64
+          save-cache: ${{ github.ref == 'refs/heads/enrichedlab/main' }}
+
+      - name: Check formatting
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo fmt --all --check
+
+      - name: Verify vendored Z3 5.3.3 in gateway graph
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo tree --locked -p openshell-gateway --features vendored-z3 | grep -q 'z3-src v503\.3\.0'
+
+      - name: Clippy on fork-touched crates
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo clippy --locked \
+            -p enrichedlab-receipts \
+            -p openshell-driver-kubernetes \
+            -p openshell-supervisor-control \
+            -p openshell-sandbox \
+            -p openshell-server \
+            -p openshell-otel \
+            --tests -- -D warnings
+
+      - name: Run fork and Linux kernel-isolation unit tests
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo test --locked -p enrichedlab-receipts
+          cargo test --locked -p openshell-driver-kubernetes
+          cargo test --locked -p openshell-supervisor-control
+          cargo test --locked -p openshell-sandbox
+          cargo test --locked -p openshell-otel --lib
+          cargo test --locked -p openshell-server --features vendored-z3 --lib
+
+  helm:
+    name: Helm chart lint and egress rendering
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Helm pinned by mise.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r url sum < <(python3 -c 'import tomllib; t = tomllib.load(open("mise.lock", "rb"))["tools"]["helm"][0]["platforms.linux-x64"]; print(t["url"], t["checksum"].removeprefix("sha256:"))')
+          curl -fsSL "$url" -o "$RUNNER_TEMP/helm.tgz"
+          echo "$sum  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          install -Dm0755 "$RUNNER_TEMP/linux-amd64/helm" "$RUNNER_TEMP/bin/helm"
+          "$RUNNER_TEMP/bin/helm" version --short
+
+      - name: Lint, render supervisor egress cases, and package chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm="$RUNNER_TEMP/bin/helm"
+          "$helm" lint deploy/helm/openshell
+          "$helm" template openshell deploy/helm/openshell \
+            --set agentSandbox.preflight.enabled=false \
+            --set-json 'gatewayConfig={"openshell.drivers.kubernetes":{"supervisor_topology":"gateway","sandbox_runtime":{"supervisor_egress":[]}}}' \
+            -s templates/supervisor-networkpolicy.yaml | tr '\n' ' ' | grep -Eq 'egress:[[:space:]]+\[\]'
+          "$helm" template openshell deploy/helm/openshell \
+            --set agentSandbox.preflight.enabled=false \
+            --set-json 'gatewayConfig={"openshell.drivers.kubernetes":{"supervisor_topology":"gateway"}}' \
+            -s templates/supervisor-networkpolicy.yaml | tr '\n' ' ' | grep -Eq 'egress:[[:space:]]+-[[:space:]]+\{\}'
+          "$helm" package deploy/helm/openshell --version 0.0.0-ci --app-version 0.0.0-ci -d out
+          test -f out/openshell-0.0.0-ci.tgz

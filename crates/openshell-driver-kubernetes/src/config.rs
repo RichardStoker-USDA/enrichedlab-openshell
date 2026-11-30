@@ -1601,7 +1601,7 @@ mod tests {
         for good in [
             "http://192.0.2.10:4317",
             "https://collector.example.org:4317",
-            "http://[fd00::1]:4317",
+            "http://[2001:db8::1]:4317",
         ] {
             assert!(
                 SupervisorTelemetry::Endpoint(good.to_string())

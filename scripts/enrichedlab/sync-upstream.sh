@@ -22,13 +22,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n $push_remote && $push_remote != origin ]]; then
+  echo "refused: --push only publishes to origin (got $push_remote)" >&2
+  exit 2
+fi
+
 upstream=${OPENSHELL_UPSTREAM_REMOTE:-upstream}
 series=enrichedlab/main
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
-  echo "refused: the working tree has uncommitted changes" >&2
+if [[ -n $(git status --porcelain) ]]; then
+  echo "refused: the working tree has uncommitted or untracked changes" >&2
   exit 2
 fi
 start_branch=$(git rev-parse --abbrev-ref HEAD)
@@ -67,13 +72,13 @@ status=0
 merge_into() {
   local branch=$1 target=$2 message=$3
   git checkout -q -B "$branch" "$series"
-  if git merge --no-ff --quiet -m "$message" "$target" >/dev/null 2>&1; then
+  if git merge --no-ff --quiet --signoff -m "$message" "$target" >/dev/null 2>&1; then
     echo "$branch: merged $target ($(git rev-parse --short "$branch"))"
     return 0
   fi
   # rerere may have resolved every conflict from an earlier resolution.
   if [[ -z $(git diff --name-only --diff-filter=U) ]]; then
-    git commit --quiet --no-edit
+    git commit --quiet --no-edit --signoff
     echo "$branch: merged $target with recorded resolutions ($(git rev-parse --short "$branch"))"
     return 0
   fi
@@ -101,6 +106,10 @@ elif [[ $newest != "$contained" ]]; then
 fi
 
 if [[ -n $push_remote ]]; then
+  if [[ $status -ne 0 ]]; then
+    echo "refused: merge preparation failed; resolve conflicts before pushing to $push_remote" >&2
+    exit "$status"
+  fi
   git push --quiet "$push_remote" main
   git push --quiet --force-with-lease "$push_remote" enrichedlab/next
   if [[ -n $merge_tag ]]; then

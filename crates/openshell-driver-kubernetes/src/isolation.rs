@@ -813,7 +813,10 @@ mod tests {
             to: Some(vec![NetworkPolicyPeer {
                 ip_block: Some(IPBlock {
                     cidr: "0.0.0.0/0".to_string(),
-                    except: Some(vec!["10.0.0.0/8".to_string(), "192.0.2.0/24".to_string()]),
+                    except: Some(vec![
+                        "198.51.100.0/24".to_string(),
+                        "192.0.2.0/24".to_string(),
+                    ]),
                 }),
                 ..Default::default()
             }]),
