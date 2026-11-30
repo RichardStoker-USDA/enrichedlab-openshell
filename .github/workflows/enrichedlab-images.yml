@@ -94,6 +94,16 @@ jobs:
         with:
           prepare-shell: "true"
 
+      - name: Configure Linux C++ wrapper for vendored Z3
+        if: contains(matrix.extra_cargo_flags, 'vendored-z3')
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          INPUTS_TRIPLE: ${{ matrix.triple }}
+        run: |
+          cxx_var="CXX_${INPUTS_TRIPLE//-/_}"
+          cxx_path=$(scripts/enrichedlab/linux-cxx-wrapper.sh "$INPUTS_TRIPLE" "$RUNNER_TEMP/${INPUTS_TRIPLE}-cxx")
+          echo "${cxx_var}=${cxx_path}" >> "$GITHUB_ENV"
+
       - uses: ./.github/actions/build-rust-binary
         with:
           package: ${{ matrix.package }}

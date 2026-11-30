@@ -65,12 +65,14 @@ jobs:
       - name: Run fork and Linux kernel-isolation unit tests
         shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo test --locked -p enrichedlab-receipts
-          cargo test --locked -p openshell-driver-kubernetes
-          cargo test --locked -p openshell-supervisor-control
-          cargo test --locked -p openshell-sandbox
-          cargo test --locked -p openshell-otel --lib
-          cargo test --locked -p openshell-server --features vendored-z3 --lib
+          CXX_x86_64_unknown_linux_gnu=$(scripts/enrichedlab/linux-cxx-wrapper.sh x86_64-unknown-linux-gnu "$RUNNER_TEMP/x86_64-unknown-linux-gnu-cxx")
+          export CXX_x86_64_unknown_linux_gnu
+          cargo nextest run --locked --profile ci -p enrichedlab-receipts
+          cargo nextest run --locked --profile ci -p openshell-driver-kubernetes
+          cargo nextest run --locked --profile ci -p openshell-supervisor-control
+          cargo nextest run --locked --profile ci -p openshell-sandbox
+          cargo nextest run --locked --profile ci -p openshell-otel --lib
+          cargo nextest run --locked --profile ci -p openshell-server --features vendored-z3 --lib
 
       - name: Exercise child capability-drop filter under both capability states
         shell: nix develop -c bash -euo pipefail {0}
