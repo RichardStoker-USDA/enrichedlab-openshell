@@ -99,12 +99,12 @@ pub fn sandbox_object(
             .metadata
             .creation_timestamp
             .as_ref()
-            .map(|t| t.0.to_rfc3339()),
+            .map(|t| t.0.to_string()),
         deletion_timestamp: object
             .metadata
             .deletion_timestamp
             .as_ref()
-            .map(|t| t.0.to_rfc3339()),
+            .map(|t| t.0.to_string()),
         labels: BoundedMap::from_pairs(object.labels()),
         pair: annotation_or_label(object, WARM_PAIR).filter(|pair| valid_label_value(pair)),
     })
@@ -202,7 +202,7 @@ pub fn pod_facts(pod: &Pod) -> PodFacts {
             .metadata
             .creation_timestamp
             .as_ref()
-            .map(|t| t.0.to_rfc3339()),
+            .map(|t| t.0.to_string()),
         containers,
         containers_omitted: 0,
     }

@@ -30,10 +30,14 @@ pub use crate::commands::provider::{
     provider_profile_describe, provider_profile_describe_text, provider_profile_export,
     provider_profile_export_text, provider_profile_import, provider_profile_lint,
     provider_profile_update, provider_refresh_config, provider_refresh_delete,
-    provider_refresh_status, provider_rotate, provider_update, sandbox_provider_attach,
-    sandbox_provider_detach, sandbox_provider_list,
+    provider_refresh_inline_secrets, provider_refresh_status, provider_rotate, provider_update,
+    sandbox_provider_attach, sandbox_provider_detach, sandbox_provider_list,
 };
 pub use crate::commands::provider_readiness::{ProviderWaitOptions, sandbox_provider_status};
+pub use crate::commands::secret::{
+    SecretCreateInput, SecretUpdateInput, SecretValueSource, secret_create, secret_delete,
+    secret_get, secret_list, secret_update,
+};
 
 use crate::color::Colorize;
 use crate::policy_update::build_policy_update_plan;
@@ -726,10 +730,17 @@ pub async fn sandbox_create(
         Err(status) => return Err(miette::miette!(status.to_string())),
     };
     let response = response.into_inner();
+    let application_service_urls = response.application_service_urls;
     let service_urls = response
         .service_urls
         .into_iter()
-        .map(|(service, url)| (service, service_url_for_gateway(&url, &effective_server)))
+        .map(|(service, url)| {
+            let url = application_service_urls
+                .get(&service)
+                .cloned()
+                .unwrap_or_else(|| service_url_for_gateway(&url, &effective_server));
+            (service, url)
+        })
         .collect::<HashMap<_, _>>();
     let sandbox = response
         .sandbox
@@ -1122,10 +1133,9 @@ pub async fn sandbox_create(
                     "\u{2713}".green().bold(),
                 );
                 if let Some(url) = service_urls.get("").filter(|url| !url.is_empty()) {
-                    eprintln!(
-                        "  Access at: {}",
-                        service_url_for_gateway(url, &effective_server)
-                    );
+                    eprintln!("  Access at: {url}");
+                } else {
+                    eprintln!("  {NO_PUBLIC_SERVICE_URL}");
                 }
             }
 
@@ -1528,11 +1538,12 @@ fn merge_rootfs_tar_driver_config(
     Ok(config)
 }
 
-/// Load sandbox policy YAML.
+/// Load a sandbox policy file, YAML or Cedar.
 ///
 /// Resolution order: `--policy` flag > `OPENSHELL_SANDBOX_POLICY` env var.
 /// Returns `None` when no policy source is configured, allowing the server
-/// to apply its own default.
+/// to apply its own default. A Cedar file is carried as-is; the gateway
+/// validates it.
 fn load_sandbox_policy(cli_path: Option<&str>) -> Result<Option<SandboxPolicy>> {
     openshell_policy::load_sandbox_policy(cli_path)
 }
@@ -1647,6 +1658,7 @@ where
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
             )),
+            ..Default::default()
         })
         .await;
     let config = match config_result {
@@ -4375,8 +4387,10 @@ pub async fn service_expose(
             target_port,
         );
     }
-    if !response.url.is_empty() {
-        let url = service_url_for_gateway(&response.url, server);
+    if response.url.is_empty() {
+        println!("  {NO_PUBLIC_SERVICE_URL}");
+    } else {
+        let url = preferred_service_url(&response, server);
         println!("  URL: {}", url.cyan());
     }
     Ok(())
@@ -4589,7 +4603,7 @@ fn print_service_endpoint_table(
             let url = if response.url.is_empty() {
                 String::new()
             } else {
-                service_url_for_gateway(&response.url, gateway_endpoint)
+                preferred_service_url(response, gateway_endpoint)
             };
             Some((
                 workspace.to_string(),
@@ -4680,7 +4694,7 @@ fn service_endpoint_to_json(
     let url = if response.url.is_empty() {
         String::new()
     } else {
-        service_url_for_gateway(&response.url, gateway_endpoint)
+        preferred_service_url(response, gateway_endpoint)
     };
 
     Some(serde_json::json!({
@@ -4690,8 +4704,12 @@ fn service_endpoint_to_json(
         "target_port": endpoint.target_port,
         "authorization_mode": service_authorization_mode_name(endpoint.authorization_mode),
         "url": url,
+        "application_url": response.application_url,
+        "gateway_url": service_url_for_gateway(&response.gateway_url, gateway_endpoint),
     }))
 }
+
+const NO_PUBLIC_SERVICE_URL: &str = "No public URL is configured for this service. Ask the gateway operator to configure application ingress or gateway service routing.";
 
 fn service_display_name(service: &str) -> &str {
     if service.is_empty() { "-" } else { service }
@@ -4704,13 +4722,16 @@ fn service_authorization_mode_name(mode: i32) -> &'static str {
     }
 }
 
-/// Read gcloud Application Default Credentials from disk.
-///
-/// Returns `(client_id, client_secret, refresh_token)`.
-///
-/// Checks `GOOGLE_APPLICATION_CREDENTIALS` first; falls back to
-/// `$CLOUDSDK_CONFIG/application_default_credentials.json` when set, then to
-/// `~/.config/gcloud/application_default_credentials.json`.
+/// Application origins are independent of the gateway transport. Only legacy
+/// gateway URLs inherit a caller's external gateway port.
+fn preferred_service_url(response: &ServiceEndpointResponse, gateway: &str) -> String {
+    if response.application_url.is_empty() {
+        service_url_for_gateway(&response.url, gateway)
+    } else {
+        response.application_url.clone()
+    }
+}
+
 fn service_url_for_gateway(service_url: &str, gateway_endpoint: &str) -> String {
     let (Ok(mut service_url), Ok(gateway_endpoint)) = (
         url::Url::parse(service_url),
@@ -5424,6 +5445,42 @@ pub async fn sandbox_upload(
 // Sandbox policy commands
 // ---------------------------------------------------------------------------
 
+pub fn sandbox_policy_lint(policy_path: &str) -> Result<()> {
+    let policy = openshell_policy::parse_sandbox_policy_file(Path::new(policy_path))?;
+    let size = policy.encoded_len();
+    if size > openshell_policy::MAX_AUTHORED_POLICY_SIZE {
+        miette::bail!(
+            "policy serialized size exceeds maximum ({size} > {})",
+            openshell_policy::MAX_AUTHORED_POLICY_SIZE
+        );
+    }
+    let mut violations: Vec<String> = openshell_policy::find_endpoint_ambiguities(&policy)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut middlewares: Vec<_> = policy.network_middlewares.iter().collect();
+    middlewares.sort_by_key(|(name, _)| *name);
+    for (name, middleware) in middlewares {
+        if middleware.middleware.starts_with("openshell/")
+            && let Err(error) = openshell_supervisor_middleware_builtins::validate_config(
+                &middleware.middleware,
+                &middleware.config.clone().unwrap_or_default(),
+            )
+        {
+            violations.push(format!("middleware config '{name}' is invalid: {error}"));
+        }
+    }
+    if let Err(error) = openshell_policy::validate_and_canonicalize_authored_policy(policy) {
+        violations.extend(error);
+    }
+    if !violations.is_empty() {
+        miette::bail!("policy is invalid:\n- {}", violations.join("\n- "));
+    }
+    println!("Policy is valid (offline): {policy_path}");
+    println!("Gateway checks for providers, external middleware, images and drivers are not run.");
+    Ok(())
+}
+
 pub async fn sandbox_policy_set_global(
     server: &str,
     policy_path: &str,
@@ -5482,6 +5539,7 @@ pub async fn sandbox_settings_get(
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
             )),
+            ..Default::default()
         })
         .await
         .into_diagnostic()?
@@ -5938,6 +5996,7 @@ pub async fn sandbox_policy_update(
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
             )),
+            ..Default::default()
         })
         .await
         .into_diagnostic()?
@@ -5946,6 +6005,12 @@ pub async fn sandbox_policy_update(
     if current.policy_source == PolicySource::Global as i32 {
         return Err(miette!(
             "policy is managed globally; delete the global policy before using `openshell policy update`"
+        ));
+    }
+    if current.policy.as_ref().is_some_and(SandboxPolicy::is_cedar) {
+        return Err(miette!(
+            "incremental policy updates are not available for Cedar policies; edit the Cedar \
+             policy and replace it with `openshell policy set`"
         ));
     }
 
@@ -6193,7 +6258,7 @@ where
                 writeln!(stdout, "---").into_diagnostic()?;
                 let policy = policy_for_view(policy, view);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
-                    .wrap_err("failed to serialize policy to YAML")?;
+                    .wrap_err("failed to serialize policy")?;
                 write!(stdout, "{yaml_str}").into_diagnostic()?;
             } else {
                 writeln!(stderr, "Policy payload not available for this version")
@@ -6229,6 +6294,7 @@ where
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 workspace.to_string(),
             )),
+            ..Default::default()
         })
         .await
         .into_diagnostic()?
@@ -6301,7 +6367,7 @@ where
                 writeln!(stdout, "---").into_diagnostic()?;
                 let policy = policy_for_view(policy, view);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
-                    .wrap_err("failed to serialize policy to YAML")?;
+                    .wrap_err("failed to serialize policy")?;
                 write!(stdout, "{yaml_str}").into_diagnostic()?;
             }
         }
@@ -6363,7 +6429,7 @@ pub async fn sandbox_policy_get_global(
                 println!("---");
                 let policy = policy_for_view(policy, view);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
-                    .wrap_err("failed to serialize policy to YAML")?;
+                    .wrap_err("failed to serialize policy")?;
                 print!("{yaml_str}");
             } else {
                 eprintln!("Policy payload not available for this version");
@@ -6448,9 +6514,7 @@ fn policy_for_view(policy: &SandboxPolicy, view: PolicyGetView) -> Cow<'_, Sandb
     }
 
     let mut base_policy = policy.clone();
-    base_policy
-        .network_policies
-        .retain(|name, _| !openshell_policy::is_provider_rule_name(name));
+    openshell_policy::strip_provider_rule_names(&mut base_policy);
     Cow::Owned(base_policy)
 }
 
@@ -7348,6 +7412,8 @@ mod tests {
     #[test]
     fn service_endpoint_json_has_raw_fields_and_normalized_url() {
         let response = ServiceEndpointResponse {
+            application_url: String::new(),
+            gateway_url: String::new(),
             endpoint: Some(ServiceEndpoint {
                 metadata: Some(ObjectMeta {
                     workspace: "team-a".to_string(),
@@ -7373,6 +7439,8 @@ mod tests {
                 "target_port": 8080,
                 "authorization_mode": "bearer_passthrough",
                 "url": "https://api.openshell.localhost:17670/",
+                "application_url": "",
+                "gateway_url": "",
             })
         );
         assert!(service_endpoint_to_json(&ServiceEndpointResponse::default(), "unused").is_none());
@@ -8130,6 +8198,20 @@ mod tests {
 
         assert!(rootfs_tar_sources_supported_for_gateway(Some(&metadata)));
         assert!(rootfs_tar_sources_supported_for_gateway(None));
+    }
+
+    #[test]
+    fn application_origin_is_preserved_when_gateway_uses_a_port_forward() {
+        let response = ServiceEndpointResponse {
+            application_url: "https://default--demo--web.services.example.com:10443/".into(),
+            gateway_url: "https://default--demo--web.api.example.com:8080/".into(),
+            url: "https://default--demo--web.services.example.com:10443/".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::preferred_service_url(&response, "https://localhost:29092"),
+            response.application_url
+        );
     }
 
     #[test]

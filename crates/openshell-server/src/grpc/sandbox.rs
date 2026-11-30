@@ -69,9 +69,10 @@ use super::provider::{
     get_provider_record, is_valid_env_key, validate_provider_environment_keys_unique_with_catalog,
 };
 use super::validation::{
-    level_matches, source_matches, validate_and_canonicalize_policy, validate_dns1123_label,
-    validate_exec_request_fields, validate_no_reserved_provider_policy_keys,
-    validate_policy_safety, validate_sandbox_governance_spec, validate_sandbox_spec,
+    level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
+    validate_dns1123_label, validate_exec_request_fields,
+    validate_no_reserved_provider_policy_keys, validate_policy_safety,
+    validate_sandbox_governance_spec, validate_sandbox_spec,
 };
 use super::{MAX_PROVIDERS, MAX_ROUTABLE_NAME_LEN};
 use crate::persistence::current_time_ms;
@@ -363,6 +364,8 @@ pub(super) async fn handle_update_sandbox(
     )
     .await?;
     Ok(Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     }))
@@ -825,6 +828,8 @@ async fn handle_create_sandbox_inner(
     .await?;
 
     let mut service_urls = HashMap::with_capacity(request.service_exposures.len());
+    let mut application_service_urls = HashMap::new();
+    let mut gateway_service_urls = HashMap::new();
     for exposure in &request.service_exposures {
         let endpoint = match super::service::expose_service_endpoint(
             state,
@@ -866,7 +871,14 @@ async fn handle_create_sandbox_inner(
                 return Err(exposure_error);
             }
         };
-        service_urls.insert(exposure.service.clone(), endpoint.into_inner().url);
+        let endpoint = endpoint.into_inner();
+        if !endpoint.application_url.is_empty() {
+            application_service_urls.insert(exposure.service.clone(), endpoint.application_url);
+        }
+        if !endpoint.gateway_url.is_empty() {
+            gateway_service_urls.insert(exposure.service.clone(), endpoint.gateway_url);
+        }
+        service_urls.insert(exposure.service.clone(), endpoint.url);
     }
 
     info!(
@@ -875,6 +887,8 @@ async fn handle_create_sandbox_inner(
         "CreateSandbox request completed successfully"
     );
     Ok(Response::new(SandboxResponse {
+        application_service_urls,
+        gateway_service_urls,
         sandbox: Some(sandbox),
         service_urls,
     }))
@@ -1053,6 +1067,8 @@ pub(super) async fn handle_get_sandbox(
         None
     };
     let mut response = Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     });
@@ -1879,6 +1895,8 @@ async fn handle_stop_sandbox_inner(
     let sandbox = state.compute.stop_sandbox(workspace, name).await?;
     info!(sandbox_name = %name, "StopSandbox request completed successfully");
     Ok(Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     }))
@@ -1915,6 +1933,9 @@ async fn handle_start_sandbox_inner(
         MinWorkspaceRole::User,
     )
     .await?;
+    if let Some(policy) = resolved.spec.as_ref().and_then(|spec| spec.policy.as_ref()) {
+        require_gateway_cedar_support(policy)?;
+    }
     let workspace = resolved.object_workspace().to_string();
     let name = resolved.object_name().to_string();
     let mut sandbox = state
@@ -1934,6 +1955,8 @@ async fn handle_start_sandbox_inner(
         .project_endpoint_status(&mut sandbox, remote_authority);
     info!(sandbox_name = %name, "StartSandbox request completed successfully");
     Ok(Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     }))
@@ -1975,6 +1998,8 @@ async fn handle_suspend_sandbox_inner(
     let sandbox = state.compute.suspend_sandbox(workspace, name).await?;
     info!(sandbox_name = %name, "SuspendSandbox request completed successfully");
     Ok(Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     }))
@@ -2011,6 +2036,9 @@ async fn handle_resume_sandbox_inner(
         MinWorkspaceRole::User,
     )
     .await?;
+    if let Some(policy) = resolved.spec.as_ref().and_then(|spec| spec.policy.as_ref()) {
+        require_gateway_cedar_support(policy)?;
+    }
     let workspace = resolved.object_workspace().to_string();
     let name = resolved.object_name().to_string();
     let mut sandbox = state
@@ -2031,6 +2059,8 @@ async fn handle_resume_sandbox_inner(
         .project_endpoint_status(&mut sandbox, remote_authority);
     info!(sandbox_name = %name, "ResumeSandbox request completed successfully");
     Ok(Response::new(SandboxResponse {
+        application_service_urls: HashMap::new(),
+        gateway_service_urls: HashMap::new(),
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     }))
@@ -2762,6 +2792,7 @@ pub(super) async fn handle_exec_sandbox(
     )
     .await
     .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+    super::mutation_audit::record_exec_relay(&state.config.audit, &sandbox, &channel_id, &req);
 
     let command_str = build_remote_exec_command(&req)
         .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
@@ -2868,6 +2899,7 @@ pub(super) async fn handle_forward_tcp(
         ));
     };
 
+    super::mutation_audit::record_forward_targets(&init);
     let target = validate_tcp_forward_init(&init)?;
 
     let sandbox = resolve_and_authorize_sandbox_name(
@@ -2882,7 +2914,7 @@ pub(super) async fn handle_forward_tcp(
     // The main process may finish between minting the SSH token and opening
     // its transport. Keep the relay reachable until terminal delivery is
     // finalized so fast commands can attach without a readiness race.
-    if !sandbox_relay_reachable(state, &sandbox) {
+    if !sandbox_relay_reachable(state, &sandbox).await? {
         return Err(Status::failed_precondition("sandbox is not ready"));
     }
 
@@ -2891,12 +2923,13 @@ pub(super) async fn handle_forward_tcp(
     let (channel_id, relay_rx) = crate::supervisor_session::open_routed_relay_with_target(
         state,
         sandbox.object_id(),
-        target,
+        target.clone(),
         init.service_id.clone(),
         std::time::Duration::from_secs(15),
     )
     .await
     .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+    super::mutation_audit::record_forward_relay(&sandbox, &channel_id, &target);
 
     let (tx, rx) = mpsc::channel::<Result<TcpForwardFrame, Status>>(256);
     let sandbox_id = sandbox.object_id().to_string();
@@ -3010,9 +3043,10 @@ async fn acquire_forward_connection_guard(
         });
     }
 
-    validate_ssh_forward_token(state, token, &sandbox_id)
+    let session = validate_ssh_forward_token(state, token, &sandbox_id)
         .await
         .map_err(|rejection| crate::auth::audit::reject_credential(Some(principal), rejection))?;
+    super::mutation_audit::record_ssh_session(session.object_name());
     crate::auth::audit::emit_ssh_session_logon(&state.logons, principal, token);
     acquire_ssh_connection_slots(state, budget, token, &sandbox_id)?;
 
@@ -3029,7 +3063,7 @@ async fn validate_ssh_forward_token(
     state: &Arc<ServerState>,
     token: &str,
     sandbox_id: &str,
-) -> Result<(), AuthRejection> {
+) -> Result<SshSession, AuthRejection> {
     let reject =
         |reason, status| AuthRejection::new(AuthMechanism::SshSessionToken, reason, status);
     let session = state
@@ -3079,7 +3113,7 @@ async fn validate_ssh_forward_token(
         }
     }
 
-    Ok(())
+    Ok(session)
 }
 
 const MAX_CONNECTIONS_PER_TOKEN: u32 = 3;
@@ -3308,6 +3342,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
         .map_err(|e| Status::internal(format!("failed to read first message: {e}")))?;
 
     let req = validate_interactive_exec_start(first_msg)?;
+    super::mutation_audit::record_exec_targets(&req);
 
     let mut request = Request::from_parts(
         metadata,
@@ -3373,6 +3408,7 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
     )
     .await
     .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+    super::mutation_audit::record_exec_relay(&state.config.audit, &sandbox, &channel_id, req);
 
     let command_str = build_remote_exec_command(req)
         .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
@@ -3430,9 +3466,14 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
 // SSH session handlers
 // ---------------------------------------------------------------------------
 
-fn sandbox_relay_reachable(state: &ServerState, sandbox: &Sandbox) -> bool {
+/// Whether a relay into the sandbox can open: always when `Ready`, and after
+/// the main process exits while its supervisor is connected to any replica.
+async fn sandbox_relay_reachable(
+    state: &Arc<ServerState>,
+    sandbox: &Sandbox,
+) -> Result<bool, Status> {
     let Some(status) = sandbox.status.as_ref() else {
-        return false;
+        return Ok(false);
     };
     if status.configuration_activated == Some(false)
         || status
@@ -3446,20 +3487,23 @@ fn sandbox_relay_reachable(state: &ServerState, sandbox: &Sandbox) -> bool {
             condition.r#type == "Ready" && condition.reason.eq_ignore_ascii_case("PodFailed")
         })
     {
-        return false;
+        return Ok(false);
     }
-    match SandboxPhase::try_from(status.phase) {
-        Ok(SandboxPhase::Ready) => true,
-        Ok(SandboxPhase::Completed | SandboxPhase::Error) => {
+    match SandboxPhase::try_from(status.phase).ok() {
+        Some(SandboxPhase::Ready) => Ok(true),
+        Some(SandboxPhase::Completed | SandboxPhase::Error) => {
             // Terminal delivery serves an admitted workload. Older records can
             // establish that one ran through its recorded main process exit.
             let activated = status.configuration_activated == Some(true)
                 || (status.configuration_activated.is_none()
                     && status.exit_code.is_some()
                     && !status.main_process_instance_id.is_empty());
-            activated && state.supervisor_sessions.has_session(sandbox.object_id())
+            if !activated {
+                return Ok(false);
+            }
+            crate::supervisor_session::supervisor_connected(state, sandbox.object_id()).await
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -3479,7 +3523,7 @@ pub(super) async fn handle_create_ssh_session(
     .await?;
     let sandbox_id = sandbox.object_id().to_string();
 
-    if !sandbox_relay_reachable(state, &sandbox) {
+    if !sandbox_relay_reachable(state, &sandbox).await? {
         return Err(Status::failed_precondition("sandbox is not ready"));
     }
 
@@ -3535,6 +3579,7 @@ pub(super) async fn handle_create_ssh_session(
         )
         .await
         .map_err(|e| Status::internal(format!("persist ssh session failed: {e}")))?;
+    super::mutation_audit::record_ssh_session(session.object_name());
 
     let (gateway_host, gateway_port) = resolve_gateway(&state.config);
     let scheme = if state.config.tls.is_some() {
@@ -3577,6 +3622,7 @@ pub(super) async fn handle_revoke_ssh_session(
             outcome: super::deletion_outcome(false, req.allow_missing, "ssh session")?,
         }));
     };
+    super::mutation_audit::record_revoked_ssh_session(&session);
     authorize_sandbox_workspace(
         &state.store,
         &state.admin_role,
@@ -3594,6 +3640,7 @@ pub(super) async fn handle_revoke_ssh_session(
     })?;
 
     if session.revoked {
+        super::mutation_audit::record_repeated_revoke();
         return Ok(Response::new(RevokeSshSessionResponse {
             outcome: openshell_core::proto::DeletionOutcome::Completed.into(),
         }));
@@ -4368,6 +4415,134 @@ mod tests {
     use openshell_core::proto::{
         GpuResourceRequirements, SandboxServiceExposure, ServiceAuthorizationMode, ServiceEndpoint,
     };
+
+    #[cfg(not(feature = "experimental"))]
+    /// A test state whose compute driver records provisioning calls.
+    async fn test_server_state_with_fake_driver() -> (
+        Arc<ServerState>,
+        Arc<crate::test_support::FakeComputeDriver>,
+    ) {
+        let mut state = test_server_state().await;
+        let driver = Arc::new(
+            crate::test_support::FakeComputeDriver::new().with_capabilities(
+                openshell_core::proto::compute::v1::GetCapabilitiesResponse {
+                    driver_name: "test".to_string(),
+                    default_image: "test/image:latest".to_string(),
+                    resource_admission_policy:
+                        openshell_core::resource_admission::DriverAdmissionConfig::default()
+                            .acknowledgement(),
+                    extension: Some(openshell_core::extension_protocol::extension_metadata(
+                        openshell_core::extension_protocol::ExtensionFamily::Compute,
+                        "test/fake",
+                        "test",
+                        [],
+                    )),
+                    ..Default::default()
+                },
+            ),
+        );
+        let compute = crate::compute::ComputeRuntime::from_driver(
+            "test".to_string(),
+            driver.clone(),
+            None,
+            state.store.clone(),
+            crate::sandbox_index::SandboxIndex::new(),
+            crate::sandbox_watch::SandboxWatchBus::new(),
+            crate::tracing_bus::TracingLogBus::new(),
+            Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
+        )
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().compute = compute;
+        driver.clear_calls();
+        (state, driver)
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    fn create_request_with_policy(
+        name: &str,
+        policy: openshell_core::proto::SandboxPolicy,
+    ) -> Request<CreateSandboxRequest> {
+        authed_request(CreateSandboxRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            name: name.to_string(),
+            spec: Some(SandboxSpec {
+                policy: Some(policy),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// Stores a stopped sandbox whose spec holds a Cedar policy, as a
+    /// Cedar-enabled gateway with a supervisor-enforced driver created it.
+    #[cfg(not(feature = "experimental"))]
+    async fn put_stopped_cedar_sandbox(state: &ServerState, name: &str) {
+        let mut sandbox = test_sandbox(name, Vec::new());
+        sandbox.spec.as_mut().unwrap().policy = Some(crate::grpc::test_support::cedar_policy());
+        sandbox.set_phase(SandboxPhase::Stopped as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    fn start_request(name: &str) -> Request<StartSandboxRequest> {
+        authed_request(StartSandboxRequest {
+            name: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            ..Default::default()
+        })
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn create_rejects_cedar_without_cedar_support() {
+        let (state, driver) = test_server_state_with_fake_driver().await;
+        let error = handle_create_sandbox(
+            &state,
+            create_request_with_policy("cedar", crate::grpc::test_support::cedar_policy()),
+        )
+        .await
+        .expect_err("Cedar is unsupported");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert!(error.message().contains("without Cedar"), "{error:?}");
+        assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn start_rejects_a_stored_cedar_sandbox_without_cedar_support() {
+        let (state, driver) = test_server_state_with_fake_driver().await;
+        put_stopped_cedar_sandbox(&state, "stored-cedar").await;
+
+        let error = handle_start_sandbox(&state, start_request("stored-cedar"))
+            .await
+            .expect_err("Cedar is unsupported");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert!(error.message().contains("without Cedar"), "{error:?}");
+        assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+    }
+
+    /// Resuming starts the workload again, so it applies the start checks.
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn resume_rejects_a_stored_cedar_sandbox_without_cedar_support() {
+        let (state, driver) = test_server_state_with_fake_driver().await;
+        put_stopped_cedar_sandbox(&state, "stored-cedar").await;
+
+        let error = handle_resume_sandbox(
+            &state,
+            authed_request(ResumeSandboxRequest {
+                name: "stored-cedar".to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("Cedar is unsupported");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert!(error.message().contains("without Cedar"), "{error:?}");
+        assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+    }
 
     #[tokio::test]
     async fn missing_launch_signer_precedes_driver_validation_and_preserves_staged_archive() {
@@ -7651,6 +7826,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_sandbox_bounds_canonical_mcp_policy_size_for_all_default_spellings() {
+        use openshell_core::rpc_error::StatusExt as _;
+
         let state = test_server_state().await;
         let max_policy_size = super::super::MAX_POLICY_SIZE;
 
@@ -7734,6 +7911,21 @@ mod tests {
                 } else {
                     let error = result.expect_err("oversized canonical policy must be rejected");
                     assert_eq!(error.code(), tonic::Code::InvalidArgument, "{sandbox_name}");
+                    let details = error.get_error_details();
+                    assert_eq!(
+                        details
+                            .bad_request()
+                            .expect("field violation")
+                            .field_violations[0]
+                            .field,
+                        "spec.policy",
+                        "{sandbox_name}"
+                    );
+                    assert_eq!(
+                        details.error_info().expect("error reason").reason,
+                        "INVALID_ARGUMENT",
+                        "{sandbox_name}"
+                    );
                     assert_eq!(
                         error.message(),
                         format!(
@@ -9687,18 +9879,18 @@ mod tests {
                 .supervisor_sessions
                 .finalize_main_process_exit("sandbox-work")
         );
-        assert!(sandbox_relay_reachable(&state, &sandbox));
+        assert!(sandbox_relay_reachable(&state, &sandbox).await.unwrap());
 
         let status = sandbox.status.as_mut().unwrap();
         status.configuration_activated = None;
         status.exit_code = Some(0);
         status.main_process_instance_id = "completed-process".into();
-        assert!(sandbox_relay_reachable(&state, &sandbox));
+        assert!(sandbox_relay_reachable(&state, &sandbox).await.unwrap());
 
         let status = sandbox.status.as_mut().unwrap();
         status.phase = SandboxPhase::Error.into();
         status.configuration_activated = Some(false);
-        assert!(!sandbox_relay_reachable(&state, &sandbox));
+        assert!(!sandbox_relay_reachable(&state, &sandbox).await.unwrap());
         let status = sandbox.status.as_mut().unwrap();
         status.configuration_activated = Some(true);
         status
@@ -9709,11 +9901,11 @@ mod tests {
                 reason: "PodFailed".into(),
                 ..Default::default()
             });
-        assert!(!sandbox_relay_reachable(&state, &sandbox));
+        assert!(!sandbox_relay_reachable(&state, &sandbox).await.unwrap());
         sandbox.status.as_mut().unwrap().conditions.clear();
 
         assert!(state.supervisor_sessions.disconnect("sandbox-work"));
-        assert!(!sandbox_relay_reachable(&state, &sandbox));
+        assert!(!sandbox_relay_reachable(&state, &sandbox).await.unwrap());
     }
 
     #[tokio::test]
